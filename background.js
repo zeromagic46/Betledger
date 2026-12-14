@@ -2,6 +2,40 @@
 // 截图 → 裁剪 → 解析引擎(云端 Claude / 本地 Ollama)→ 存草稿
 
 const DASH = chrome.runtime.getURL("dashboard.html");
+const PARSE_STALE_MS = 65_000;
+const FETCH_TIMEOUT_MS = 45_000;
+const PADDLE_POLL_MAX_MS = 45_000;
+const PADDLE_POLL_INTERVAL_MS = 1_500;
+const PADDLE_REQ_TIMEOUT_MS = 15_000;
+
+async function fetchWithTimeout(url, options = {}, timeoutMs = FETCH_TIMEOUT_MS) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...options, signal: ctrl.signal });
+  } catch (e) {
+    if (e && e.name === "AbortError") {
+      throw new Error(`请求超时(${Math.round(timeoutMs / 1000)}s),请检查网络或重试`);
+    }
+    throw e;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function recoverStaleParsing() {
+  const { parsing, parsingStartedAt } = await chrome.storage.local.get(["parsing", "parsingStartedAt"]);
+  if (parsing && (!parsingStartedAt || Date.now() - parsingStartedAt > PARSE_STALE_MS)) {
+    await chrome.storage.local.set({
+      parsing: false,
+      parsingStartedAt: 0,
+      lastError: "上次解析超时或后台服务已休眠,请重新框选或换用其他解析引擎。",
+    });
+  }
+}
+
+chrome.runtime.onStartup.addListener(() => { recoverStaleParsing().catch(() => {}); });
+recoverStaleParsing().catch(() => {});
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === "start-capture") {
@@ -10,7 +44,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
   if (msg.type === "area-selected") {
     handleArea(msg, sender.tab).catch((e) =>
-      chrome.storage.local.set({ parsing: false, lastError: "截取失败:" + String(e.message || e) }));
+      chrome.storage.local.set({ parsing: false, parsingStartedAt: 0, lastError: "截取失败:" + String(e.message || e) }));
     sendResponse({ ok: true });
     return false;
   }
@@ -73,7 +107,7 @@ async function handleArea(msg, tab) {
     return;
   }
 
-  await chrome.storage.local.set({ parsing: true, lastError: "" });
+  await chrome.storage.local.set({ parsing: true, parsingStartedAt: Date.now(), lastError: "" });
   chrome.tabs.create({ url: DASH + "#confirm" });
 
   try {
@@ -84,10 +118,15 @@ async function handleArea(msg, tab) {
     const bets = normalize(raw);
     if (!bets.length) throw new Error("未识别到任何投注,请框选更完整的注单区域");
     const { drafts = [] } = await chrome.storage.local.get("drafts");
-    await chrome.storage.local.set({ drafts: [...bets.map((b) => ({ ...b, img: thumb })), ...drafts], parsing: false });
+    await chrome.storage.local.set({
+      drafts: [...bets.map((b) => ({ ...b, img: thumb })), ...drafts],
+      parsing: false,
+      parsingStartedAt: 0,
+    });
   } catch (e) {
     await chrome.storage.local.set({
       parsing: false,
+      parsingStartedAt: 0,
       lastError: (engine === "ollama" ? "本地 Ollama 解析失败:" : engine === "custom" ? "自定义 API 解析失败:" : engine === "paddleocr" ? "PaddleOCR 解析失败:" : "AI 解析失败:") + String(e.message || e),
     });
   }
@@ -136,7 +175,7 @@ function normalize(arr) {
 
 // ---------- 云端 Claude ----------
 async function callClaude(apiKey, base64Png) {
-  const resp = await fetch("https://api.anthropic.com/v1/messages", {
+  const resp = await fetchWithTimeout("https://api.anthropic.com/v1/messages", {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -162,7 +201,7 @@ async function callClaude(apiKey, base64Png) {
   return extractJson(text);
 }
 
-// ---------- PaddleOCR-VL 异步任务:提交 job → 轮询 → 取 jsonl → 文本模型结构化 ----------
+// ---------- PaddleOCR-VL 异步任务:提交 job → 轮询(MV3 超时与保活兜底) → 取 jsonl → 本地规则解析 ----------
 async function callPaddleOCR(cfg, base64Png) {
   const jobUrl = (cfg.paddleUrl || "https://paddleocr.aistudio-app.com/api/v2/ocr/jobs").trim().replace(/\/+$/, "");
   const token = cfg.paddleToken;
@@ -180,32 +219,51 @@ async function callPaddleOCR(cfg, base64Png) {
   form.append("file", new Blob([bytes], { type: "image/png" }), "slip.png");
 
   // 1) 提交任务
-  const sub = await fetch(jobUrl, {
+  const sub = await fetchWithTimeout(jobUrl, {
     method: "POST",
     headers: { "Authorization": "bearer " + token },
     body: form,
-  });
+  }, PADDLE_REQ_TIMEOUT_MS);
   if (sub.status === 401 || sub.status === 403) throw new Error("OCR 鉴权失败(" + sub.status + "),请检查访问令牌");
   if (!sub.ok) throw new Error("提交任务失败 HTTP " + sub.status + ": " + (await sub.text()).slice(0, 200));
   const subJson = await sub.json();
   const jobId = subJson.data && subJson.data.jobId;
   if (!jobId) throw new Error("未拿到 jobId:" + JSON.stringify(subJson).slice(0, 150));
 
-  // 2) 轮询(最多约 60 秒)
+  // 2) 轮询: 受墙钟总超时与单次请求超时双重限制,并在等待期间保活 MV3 Service Worker
+  const deadline = Date.now() + PADDLE_POLL_MAX_MS;
   let jsonlUrl = "";
-  for (let i = 0; i < 30; i++) {
-    await new Promise((r) => setTimeout(r, 2500));
-    const pr = await fetch(jobUrl + "/" + jobId, { headers: { "Authorization": "bearer " + token } });
-    if (!pr.ok) throw new Error("查询任务失败 HTTP " + pr.status);
-    const pj = await pr.json();
-    const state = pj.data && pj.data.state;
-    if (state === "done") { jsonlUrl = pj.data.resultUrl && pj.data.resultUrl.jsonUrl; break; }
-    if (state === "failed") throw new Error("OCR 任务失败:" + (pj.data && pj.data.errorMsg || "未知原因"));
+  let consecutiveErrors = 0;
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, PADDLE_POLL_INTERVAL_MS));
+    // 轻量扩展 API 调用,避免 MV3 Service Worker 在轮询间隙因空闲被提前休眠
+    await chrome.runtime.getPlatformInfo().catch(() => {});
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    try {
+      const pr = await fetchWithTimeout(
+        jobUrl + "/" + jobId,
+        { headers: { "Authorization": "bearer " + token } },
+        Math.min(PADDLE_REQ_TIMEOUT_MS, remaining),
+      );
+      if (!pr.ok) throw new Error("查询任务失败 HTTP " + pr.status);
+      const pj = await pr.json();
+      consecutiveErrors = 0;
+      const state = pj.data && pj.data.state;
+      if (state === "done") { jsonlUrl = pj.data.resultUrl && pj.data.resultUrl.jsonUrl; break; }
+      if (state === "failed") throw new Error("OCR 任务失败:" + (pj.data && pj.data.errorMsg || "未知原因"));
+    } catch (e) {
+      if (String(e.message || "").startsWith("OCR 任务失败:")) throw e;
+      consecutiveErrors++;
+      if (consecutiveErrors >= 3) throw e;
+    }
   }
-  if (!jsonlUrl) throw new Error("OCR 处理超时,请重试或换用其他引擎");
+  if (!jsonlUrl) {
+    throw new Error(`OCR 处理超时(超过 ${Math.round(PADDLE_POLL_MAX_MS / 1000)} 秒,任务号 ${jobId}),请重试或换用其他视觉引擎`);
+  }
 
   // 3) 下载 jsonl,拼接所有页 markdown
-  const jr = await fetch(jsonlUrl);
+  const jr = await fetchWithTimeout(jsonlUrl, {}, PADDLE_REQ_TIMEOUT_MS);
   if (!jr.ok) throw new Error("下载结果失败 HTTP " + jr.status);
   const lines = (await jr.text()).trim().split("\n").filter(Boolean);
   let mdText = "";
@@ -312,7 +370,7 @@ function parseOneSlip(raw) {
 async function callOpenAICompat(cfg, base64Png) {
   const base = (cfg.customBase || "https://aistudio.baidu.com/llm/lmapi/v3").replace(/\/+$/, "");
   const model = cfg.customModel || "ernie-4.5-turbo-vl-32k";
-  const resp = await fetch(base + "/chat/completions", {
+  const resp = await fetchWithTimeout(base + "/chat/completions", {
     method: "POST",
     headers: { "Content-Type": "application/json", "Authorization": "Bearer " + cfg.customKey },
     body: JSON.stringify({
@@ -345,7 +403,7 @@ async function callOllama(cfg, base64Png) {
   const model = cfg.ollamaModel || "qwen2.5vl:7b";
   let resp;
   try {
-    resp = await fetch(url + "/api/chat", {
+    resp = await fetchWithTimeout(url + "/api/chat", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({

@@ -9,6 +9,23 @@ const S = {
 const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
 const fmt = (n, d = 2) => (n < 0 ? "-" : "") + Math.abs(n).toFixed(d).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const safeDataImage = (u) => {
+  const s = String(u || "").trim();
+  return /^data:image\/(png|jpe?g|webp|gif);base64,[A-Za-z0-9+/=]+$/.test(s) ? s : "";
+};
+async function ensureHostPermission(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    if (u.protocol !== "https:" && u.protocol !== "http:") return true;
+    const origin = `${u.protocol}//${u.host}/*`;
+    if (!chrome.permissions || !chrome.permissions.contains) return true;
+    if (await chrome.permissions.contains({ origins: [origin] })) return true;
+    return await chrome.permissions.request({ origins: [origin] });
+  } catch {
+    return false;
+  }
+}
+const PARSE_STALE_MS = 65_000;
 const mix = (c, p) => `color-mix(in srgb, ${c} ${p}%, transparent)`;
 const pillBg = (st) => ({ win: "var(--winbg)", halfwin: "var(--winbg)", loss: "var(--lossbg)", halfloss: "var(--lossbg)", pending: "var(--warnbg)", void: "var(--panel-soft)" }[st] || "var(--panel-soft)");
 const pnl = (b) => {
@@ -40,10 +57,17 @@ let fs = { q: "", status: "all", sport: "all", book: "all", strategy: "all", fro
 const TITLES = { dash: "仪表盘", confirm: "待确认", list: "我的注单", add: "新增注单", analysis: "分析", tools: "工具", settings: "设置" };
 
 async function load() {
-  const d = await chrome.storage.local.get(["bets", "drafts", "parsing", "lastError", "apiKey", "theme",
+  const d = await chrome.storage.local.get(["bets", "drafts", "parsing", "parsingStartedAt", "lastError", "apiKey", "theme",
     "engine", "ollamaUrl", "ollamaModel", "bankroll", "customBase", "customKey", "customModel",
     "paddleUrl", "paddleToken", "paddleStructModel", "paddleModel"]);
-  state = { bets: d.bets || [], drafts: d.drafts || [], parsing: !!d.parsing, lastError: d.lastError || "",
+  let parsing = !!d.parsing;
+  let lastError = d.lastError || "";
+  if (parsing && (!d.parsingStartedAt || Date.now() - d.parsingStartedAt > PARSE_STALE_MS)) {
+    parsing = false;
+    lastError = lastError || "上次解析超时或后台服务已休眠,请重新框选或换用其他解析引擎。";
+    chrome.storage.local.set({ parsing: false, parsingStartedAt: 0, lastError });
+  }
+  state = { bets: d.bets || [], drafts: d.drafts || [], parsing, lastError,
     apiKey: d.apiKey || "", engine: d.engine || "claude",
     ollamaUrl: d.ollamaUrl || "http://localhost:11434", ollamaModel: d.ollamaModel || "qwen2.5vl:7b",
     bankroll: +d.bankroll || 0,
@@ -211,8 +235,9 @@ const statCard = (label, value, color, sub) =>
 
 // ================= form =================
 function formHtml(b, saveLabel, saveAct, cancelAct) {
-  return `<div class="panel" data-form="${b.id || ""}">
-    ${b.img ? `<div style="margin-bottom:14px"><img src="${b.img}" style="max-width:100%;max-height:220px;border-radius:8px;border:1px solid var(--line)"></div>` : ""}
+  const safeImg = safeDataImage(b.img);
+  return `<div class="panel" data-form="${esc(b.id || "")}">
+    ${safeImg ? `<div style="margin-bottom:14px"><img src="${esc(safeImg)}" style="max-width:100%;max-height:220px;border-radius:8px;border:1px solid var(--line)"></div>` : ""}
     <div class="fields">
       <label><div class="fl micro">日期</div><input type="date" name="date" value="${esc(b.date)}"></label>
       <label><div class="fl micro">运动</div><input name="sport" value="${esc(b.sport)}" placeholder="足球" list="sportList"></label>
@@ -670,21 +695,26 @@ document.addEventListener("click", (e) => {
     state.ollamaUrl = $("#ollamaUrlInput").value.trim() || "http://localhost:11434";
     state.ollamaModel = $("#ollamaModelInput").value.trim() || "qwen2.5vl:7b";
     chrome.storage.local.set({ ollamaUrl: state.ollamaUrl, ollamaModel: state.ollamaModel });
-    $("#keyMsg").textContent = "已保存。";
+    ensureHostPermission(state.ollamaUrl).then((ok) => {
+      $("#keyMsg").textContent = ok ? "已保存。" : "已保存，但未授予该地址的网络权限，解析时可能失败。";
+    });
   }
   if (act === "test-ollama") {
     const url = ($("#ollamaUrlInput").value.trim() || "http://localhost:11434").replace(/\/+$/, "");
     const model = $("#ollamaModelInput").value.trim() || "qwen2.5vl:7b";
     $("#keyMsg").textContent = "正在连接 " + url + " …";
-    fetch(url + "/api/tags").then(async (r) => {
-      if (!r.ok) throw new Error("HTTP " + r.status + (r.status === 403 ? "(需设置 OLLAMA_ORIGINS,见上方说明)" : ""));
-      const d = await r.json();
-      const names = (d.models || []).map((m) => m.name);
-      $("#keyMsg").textContent = names.includes(model)
-        ? `连接成功,模型 ${model} 已就绪。`
-        : `连接成功,但未找到模型 ${model}。已安装:${names.join("、") || "无"}。请先执行 ollama pull ${model}`;
-    }).catch((err) => {
-      $("#keyMsg").textContent = "连接失败:" + err.message + "。请确认 Ollama 正在运行且已设置 OLLAMA_ORIGINS。";
+    ensureHostPermission(url).then((ok) => {
+      if (!ok) { $("#keyMsg").textContent = "未授予该地址的访问权限，无法测试连接。"; return; }
+      fetch(url + "/api/tags").then(async (r) => {
+        if (!r.ok) throw new Error("HTTP " + r.status + (r.status === 403 ? "(需设置 OLLAMA_ORIGINS,见上方说明)" : ""));
+        const d = await r.json();
+        const names = (d.models || []).map((m) => m.name);
+        $("#keyMsg").textContent = names.includes(model)
+          ? `连接成功,模型 ${model} 已就绪。`
+          : `连接成功,但未找到模型 ${model}。已安装:${names.join("、") || "无"}。请先执行 ollama pull ${model}`;
+      }).catch((err) => {
+        $("#keyMsg").textContent = "连接失败:" + err.message + "。请确认 Ollama 正在运行且已设置 OLLAMA_ORIGINS。";
+      });
     });
   }
   if (act === "save-custom") {
@@ -692,7 +722,9 @@ document.addEventListener("click", (e) => {
     state.customKey = $("#customKeyInput").value.trim();
     state.customModel = $("#customModelInput").value.trim() || "ernie-4.5-turbo-vl-32k";
     chrome.storage.local.set({ customBase: state.customBase, customKey: state.customKey, customModel: state.customModel });
-    $("#keyMsg").textContent = "已保存。";
+    ensureHostPermission(state.customBase).then((ok) => {
+      $("#keyMsg").textContent = ok ? "已保存。" : "已保存，但未授予该 API 域名的访问权限，解析时可能失败。";
+    });
   }
   if (act === "test-custom") {
     const base = ($("#customBaseInput").value.trim() || "https://aistudio.baidu.com/llm/lmapi/v3").replace(/\/+$/, "");
@@ -700,23 +732,31 @@ document.addEventListener("click", (e) => {
     const model = $("#customModelInput").value.trim() || "ernie-4.5-turbo-vl-32k";
     if (!key) { $("#keyMsg").textContent = "请先填写 API Key。"; return; }
     $("#keyMsg").textContent = "正在测试 " + base + " …";
-    fetch(base + "/chat/completions", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "Authorization": "Bearer " + key },
-      body: JSON.stringify({ model, max_tokens: 8, messages: [{ role: "user", content: "回复:OK" }] }),
-    }).then(async (r) => {
-      if (r.status === 401 || r.status === 403) throw new Error("鉴权失败(" + r.status + "),请检查 Key");
-      if (r.status === 404) throw new Error("接口或模型不存在(404),检查 Base URL 与模型名");
-      if (!r.ok) throw new Error("HTTP " + r.status + ": " + (await r.text()).slice(0, 120));
-      $("#keyMsg").textContent = "连接成功,模型 " + model + " 可用。注意:文本连通不代表该模型支持图片,请确认选的是视觉(VL)模型。";
-    }).catch((err) => { $("#keyMsg").textContent = "测试失败:" + err.message; });
+    ensureHostPermission(base).then((ok) => {
+      if (!ok) { $("#keyMsg").textContent = "未授予该 API 域名的访问权限，无法测试连接。"; return; }
+      fetch(base + "/chat/completions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "Authorization": "Bearer " + key },
+        body: JSON.stringify({ model, max_tokens: 8, messages: [{ role: "user", content: "回复:OK" }] }),
+      }).then(async (r) => {
+        if (r.status === 401 || r.status === 403) throw new Error("鉴权失败(" + r.status + "),请检查 Key");
+        if (r.status === 404) throw new Error("接口或模型不存在(404),检查 Base URL 与模型名");
+        if (!r.ok) throw new Error("HTTP " + r.status + ": " + (await r.text()).slice(0, 120));
+        $("#keyMsg").textContent = "连接成功,模型 " + model + " 可用。注意:文本连通不代表该模型支持图片,请确认选的是视觉(VL)模型。";
+      }).catch((err) => { $("#keyMsg").textContent = "测试失败:" + err.message; });
+    });
   }
   if (act === "save-paddle") {
     state.paddleUrl = $("#paddleUrlInput").value.trim();
     state.paddleToken = $("#paddleTokenInput").value.trim();
     state.paddleModel = $("#paddleModelInput").value.trim() || "PaddleOCR-VL-1.6";
     chrome.storage.local.set({ paddleUrl: state.paddleUrl, paddleToken: state.paddleToken, paddleModel: state.paddleModel });
-    $("#keyMsg").textContent = state.paddleUrl && state.paddleToken ? "已保存。" : "已保存,但服务地址和访问令牌都填上才能用。";
+    const req = state.paddleUrl ? ensureHostPermission(state.paddleUrl) : Promise.resolve(true);
+    req.then((ok) => {
+      $("#keyMsg").textContent = !ok
+        ? "已保存，但未授予该 OCR 服务域名的访问权限。"
+        : (state.paddleUrl && state.paddleToken ? "已保存。" : "已保存,但服务地址和访问令牌都填上才能用。");
+    });
   }
   if (act === "test-paddle") {
     const token = $("#paddleTokenInput").value.trim();

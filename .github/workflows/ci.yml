@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run pre-publish secret and personal file scan
+        run: bash check_before_publish.sh
+
+      - name: Validate manifest.json and host permissions
+        run: |
+          node - <<'EOF'
+          const fs = require("fs");
+          const m = JSON.parse(fs.readFileSync("manifest.json", "utf8"));
+          if (m.manifest_version !== 3) throw new Error("Expected manifest_version 3");
+          const hosts = m.host_permissions || [];
+          if (hosts.includes("https://*/*") || hosts.includes("<all_urls>")) {
+            throw new Error("Overly broad host_permissions detected: " + JSON.stringify(hosts));
+          }
+          console.log("manifest.json OK:", m.name, m.version);
+          EOF
+
+      - name: Check JavaScript syntax
+        run: |
+          for f in background.js dashboard.js popup.js selector.js; do
+            node --check "$f"
+          done
+          echo "All JS syntax checks passed."

@@ -13,10 +13,14 @@
   "host_permissions": [
     "http://127.0.0.1/*",
     "http://localhost/*",
-    "https://*.bcebos.com/*",
-    "https://*/*",
+    "https://api.anthropic.com/*",
     "https://aistudio.baidu.com/*",
-    "https://paddleocr.aistudio-app.com/*"
+    "https://paddleocr.aistudio-app.com/*",
+    "https://*.bcebos.com/*"
+  ],
+  "optional_host_permissions": [
+    "https://*/*",
+    "http://*/*"
   ],
   "background": {
     "service_worker": "background.js"

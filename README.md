@@ -57,7 +57,8 @@
 
 | 引擎 | 说明 |
 |---|---|
-| 兼容 API（推荐） | 任意 OpenAI 兼容的**视觉模型**，如阿里通义 `qwen-vl` 系列、百度星河 ERNIE-VL 等。填 Base URL + Key + 模型名即可。 |
+| 云端 Claude（默认） | 直接调用 Anthropic 官方 Messages API（默认模型 `claude-sonnet-4-6`），填入以 `sk-ant-` 开头的 API Key 即可，整页网格与多注识别准确度高。 |
+| 兼容 API（推荐） | 任意 OpenAI 兼容的**视觉模型**，如阿里通义 `qwen-vl` 系列、百度星河 ERNIE-VL 等。填 Base URL + Key + 模型名即可（首次使用非内置域名时会按需请求该域名的主机权限）。 |
 | 本地 Ollama | 本机运行视觉模型(如 `qwen2.5vl`)，截图不出本机，零 API 费用。 |
 | PaddleOCR-VL | OCR 识别 + 内置规则解析，仅需 OCR 令牌。 |
 
@@ -65,10 +66,10 @@
 
 ## 安装（开发者模式）
 
-1. 下载或 `git clone` 本仓库
-2. 浏览器打开 `chrome://extensions`
+1. 从 [Releases](../../releases) 下载最新扩展压缩包并解压（或 `git clone` 本仓库）
+2. 浏览器打开 `chrome://extensions`（Edge 为 `edge://extensions`）
 3. 打开右上角「开发者模式」
-4. 点「加载已解压的扩展程序」，选择本项目文件夹
+4. 点「加载已解压的扩展程序」，选择解压后的扩展文件夹
 
 ## 使用
 
