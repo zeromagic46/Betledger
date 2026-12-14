@@ -25,7 +25,7 @@ jobs:
 
       - name: Package extension zip
         env:
-          TAG: ${{ inputs.tag || github.ref_name }}
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
         run: |
           zip -r "betledger-${TAG}.zip" \
             manifest.json background.js dashboard.html dashboard.js \
@@ -35,21 +35,25 @@ jobs:
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ inputs.tag || github.ref_name }}
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
         run: |
+          cat > /tmp/release_notes.md <<EOF
+          ### 更新内容
+
+          - **权限收紧**：移除 \`manifest.json\` 中的全站 \`https://*/*\` 主机权限，改为内置服务域名 + \`optional_host_permissions\` 按需授权。
+          - **安全性加固**：校验草稿缩略图 \`data:image/\` 前缀与 Base64 格式，防止潜在注入风险。
+          - **MV3 稳定性优化**：为 PaddleOCR 异步轮询及其他解析引擎增加单次请求超时、墙钟总超时、Service Worker 保活与解析状态卡死兜底恢复。
+          - **文档与体积优化**：补齐 README 中云端 Claude 解析引擎说明；大幅压缩 \`screenshots/\` 截图体积；接入 \`check_before_publish.sh\` 到 GitHub Actions CI。
+
+          ### 安装方式
+
+          下载下方 \`betledger-${TAG}.zip\` 并解压，在 \`chrome://extensions\`（或 \`edge://extensions\`）开启开发者模式后点击「加载已解压的扩展程序」选择解压目录即可。
+          EOF
+          sed -i 's/^          //' /tmp/release_notes.md
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "betledger-${TAG}.zip" --clobber
           else
             gh release create "$TAG" "betledger-${TAG}.zip" \
               --title "$TAG" \
-              --notes "### 更新内容
-
-- **权限收紧**：移除 \`manifest.json\` 中的全站 \`https://*/*\` 主机权限，改为内置服务域名 + \`optional_host_permissions\` 按需授权。
-- **安全性加固**：校验草稿缩略图 \`data:image/\` 前缀与 Base64 格式，防止潜在注入风险。
-- **MV3 稳定性优化**：为 PaddleOCR 异步轮询及其他解析引擎增加单次请求超时、墙钟总超时、Service Worker 保活与解析状态卡死兜底恢复。
-- **文档与体积优化**：补齐 README 中云端 Claude 解析引擎说明；大幅压缩 \`screenshots/\` 截图体积；接入 \`check_before_publish.sh\` 到 GitHub Actions CI。
-
-### 安装方式
-
-下载下方 \`betledger-${TAG}.zip\` 并解压，在 \`chrome://extensions\`（或 \`edge://extensions\`）开启开发者模式后点击「加载已解压的扩展程序」选择解压目录即可。"
+              --notes-file /tmp/release_notes.md
           fi
