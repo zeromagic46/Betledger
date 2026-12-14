@@ -1,0 +1,55 @@
+name: Release Extension
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v4.4.0)"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run pre-publish checks
+        run: bash check_before_publish.sh
+
+      - name: Package extension zip
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          zip -r "betledger-${TAG}.zip" \
+            manifest.json background.js dashboard.html dashboard.js \
+            popup.html popup.js selector.js icons LICENSE README.md
+          ls -lh "betledger-${TAG}.zip"
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "betledger-${TAG}.zip" --clobber
+          else
+            gh release create "$TAG" "betledger-${TAG}.zip" \
+              --title "$TAG" \
+              --notes "### 更新内容
+
+- **权限收紧**：移除 \`manifest.json\` 中的全站 \`https://*/*\` 主机权限，改为内置服务域名 + \`optional_host_permissions\` 按需授权。
+- **安全性加固**：校验草稿缩略图 \`data:image/\` 前缀与 Base64 格式，防止潜在注入风险。
+- **MV3 稳定性优化**：为 PaddleOCR 异步轮询及其他解析引擎增加单次请求超时、墙钟总超时、Service Worker 保活与解析状态卡死兜底恢复。
+- **文档与体积优化**：补齐 README 中云端 Claude 解析引擎说明；大幅压缩 \`screenshots/\` 截图体积；接入 \`check_before_publish.sh\` 到 GitHub Actions CI。
+
+### 安装方式
+
+下载下方 \`betledger-${TAG}.zip\` 并解压，在 \`chrome://extensions\`（或 \`edge://extensions\`）开启开发者模式后点击「加载已解压的扩展程序」选择解压目录即可。"
+          fi
